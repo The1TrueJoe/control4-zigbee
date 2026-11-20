@@ -1,0 +1,182 @@
+//! c4zapd wiring: configuration from board.env, the shared status the control
+//! surface reads, and the TCP-7910 ZapServer loop that bridges the Director's
+//! zserver to the local EM357.
+
+mod control;
+mod flasher;
+mod ncp_serial;
+
+use c4zap::bridge;
+use c4zap::ezsp::Ncp;
+use c4zap::mode::{self, Flasher, Mode, ModeStore};
+use c4zap::wire::{self, ZapCommand};
+use flasher::ZigbeeToolFlasher;
+use ncp_serial::NcpSerial;
+use std::io;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Everything the control surface reads and the mode switch mutates.
+pub struct Shared {
+    mode: Mutex<Mode>,
+    pub stack: Mutex<Option<String>>,
+    pub ap_listening: AtomicBool,
+    pub director_connected: AtomicBool,
+    store: ModeStore,
+}
+
+impl Shared {
+    pub fn mode(&self) -> Mode {
+        *self.mode.lock().unwrap()
+    }
+}
+
+/// Apply a mode change: firmware swap (via openHC's tool) + persist + refresh
+/// status. A swap away from the running role takes effect fully on the next
+/// start of c4zapd/ohc-zigbee (one radio, one owner) — the caller should restart
+/// the services; we do the durable part here.
+pub fn apply_mode(sh: &Shared, target: Mode) -> Result<Mode, String> {
+    let mut flasher = ZigbeeToolFlasher::default();
+    let m = mode::switch(target, &sh.store, &mut flasher)?;
+    *sh.mode.lock().unwrap() = m;
+    *sh.stack.lock().unwrap() = flasher.current_stack();
+    Ok(m)
+}
+
+struct Config {
+    tty: Option<String>,
+    baud: u32,
+    ap_bind: String,
+    http_addr: String,
+    mqtt_host: String,
+    mqtt_port: u16,
+    mqtt_base: String,
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+impl Config {
+    fn from_env() -> Config {
+        let base = std::env::var("OHC_MQTT_BASE").unwrap_or_else(|_| {
+            let host = std::fs::read_to_string("/etc/hostname")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "openhc".into());
+            format!("openhc/{host}")
+        });
+        Config {
+            tty: std::env::var("OHC_ZIGBEE_TTY").ok().filter(|s| !s.is_empty()),
+            baud: env_or("OHC_ZIGBEE_C4_BAUD", "115200").parse().unwrap_or(115200),
+            ap_bind: env_or("OHC_C4ZIGBEE_AP_BIND", "0.0.0.0:7910"),
+            http_addr: env_or("OHC_C4ZIGBEE_HTTP", "127.0.0.1:7920"),
+            mqtt_host: env_or("OHC_MQTT_HOST", "127.0.0.1"),
+            mqtt_port: env_or("OHC_MQTT_PORT", "1883").parse().unwrap_or(1883),
+            mqtt_base: base,
+        }
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    let cfg = Config::from_env();
+    let store = ModeStore::new(ModeStore::default_path());
+    let mode = store.load();
+    let sh = Arc::new(Shared {
+        mode: Mutex::new(mode),
+        stack: Mutex::new(None),
+        ap_listening: AtomicBool::new(false),
+        director_connected: AtomicBool::new(false),
+        store,
+    });
+
+    // Control surface (always on, so the box can be toggled even in standard mode).
+    {
+        let (sh_h, addr) = (sh.clone(), cfg.http_addr.clone());
+        std::thread::spawn(move || control::http_thread(sh_h, addr));
+        let (sh_m, host, base) = (sh.clone(), cfg.mqtt_host.clone(), cfg.mqtt_base.clone());
+        let port = cfg.mqtt_port;
+        std::thread::spawn(move || control::mqtt_thread(sh_m, host, port, base));
+    }
+
+    match (mode, cfg.tty.as_deref()) {
+        (Mode::Control4, Some(tty)) => {
+            // Make sure the radio is on C4's 4.7.2 before we take the port.
+            if let Err(e) = apply_mode(&sh, Mode::Control4) {
+                eprintln!("c4zapd: ensure 4.7.2: {e}");
+            }
+            serve_ap(&sh, tty, cfg.baud, &cfg.ap_bind)
+        }
+        (Mode::Control4, None) => Err("control4 mode but OHC_ZIGBEE_TTY is unset".into()),
+        (Mode::Standard, _) => {
+            // ohc-zigbee / zigbee2mqtt own the radio in standard mode; we only
+            // host the control surface so the box can be switched to AP mode.
+            eprintln!("c4zapd: standard mode — radio owned by ohc-zigbee; control surface up");
+            park()
+        }
+    }
+}
+
+fn park() -> Result<(), String> {
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// Open the NCP and serve the Director on :7910. Reconnects the radio once; a
+/// dropped Director connection just waits for the next.
+fn serve_ap(sh: &Shared, tty: &str, baud: u32, bind: &str) -> Result<(), String> {
+    let mut ncp = NcpSerial::open(tty, baud).map_err(|e| format!("open NCP {tty}: {e}"))?;
+    eprintln!("c4zapd: EM357 up on {tty}; Control4 AP listening on {bind}");
+    let listener = TcpListener::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
+    sh.ap_listening.store(true, Ordering::Relaxed);
+
+    for conn in listener.incoming() {
+        let stream = match conn {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("c4zapd: accept: {e}");
+                continue;
+            }
+        };
+        let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+        eprintln!("c4zapd: zserver connected from {peer}");
+        sh.director_connected.store(true, Ordering::Relaxed);
+        if let Err(e) = serve_director(&mut ncp, stream) {
+            eprintln!("c4zapd: director session ended: {e}");
+        }
+        sh.director_connected.store(false, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// One Director session: bridge commands and forward unsolicited NCP callbacks.
+fn serve_director(ncp: &mut NcpSerial, mut stream: TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    let mut writer = stream.try_clone()?;
+    loop {
+        match wire::read_frame(&mut stream) {
+            Ok(buf) => {
+                let cmd = ZapCommand::decode(&buf);
+                let rsp = bridge::handle(&cmd, ncp);
+                wire::write_frame(&mut writer, &rsp.encode())?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+                // idle: forward any NCP callback as a signal (id=0)
+                drain_callbacks(ncp, &mut writer)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn drain_callbacks(ncp: &mut NcpSerial, writer: &mut impl io::Write) -> io::Result<()> {
+    while let Some((id, params)) = ncp.poll_callback()? {
+        if let Some(sig) = bridge::callback_to_signal(id, &params) {
+            wire::write_frame(writer, &sig.encode())?;
+        }
+    }
+    Ok(())
+}
