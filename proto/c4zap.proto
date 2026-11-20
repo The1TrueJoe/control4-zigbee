@@ -1,0 +1,254 @@
+// Control4 Zigbee AP (zap) ⇄ Zigbee Server (zserver) wire protocol.
+//
+// Recovered from the EA3 factory image's libzap.so (protobuf descriptors are
+// self-describing: 36 of 47 messages decoded verbatim from the embedded
+// FileDescriptorProto blobs). This is a REIMPLEMENTATION of the schema for
+// interoperability with the owner's own Control4 Director — no Control4 source
+// is copied. Field numbers/types of the 36 are exact; the small leaf types
+// marked `RE-inferred` had their definitions in a lib not present in the backup
+// and are reconstructed from usage + Zigbee/Ember convention — confirm against a
+// live capture before trusting them on the wire. See PROTOCOL.md.
+//
+// Transport: TCP 7910. zap listens (ZapServer), zserver dials in (by IP).
+// Each message on the stream is a length-delimited ZapCommandPBuf (server→AP) or
+// ZapResponsePBuf (AP→server). Params ride in a google.protobuf.Any that packs
+// one of the ZapSig* messages below, selected by the `cmd`/`rsp` string.
+
+syntax = "proto3";
+package c4.pb;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/timestamp.proto";
+
+// ===== Envelope =====
+
+message ZapCommandPBuf {               // zserver → zap
+  string cmd = 1;                      // dispatch key, e.g. "getZapInfo", "formNetwork"
+  ZserverMessagePriorityPEnum priority = 2;
+  google.protobuf.Any params = 3;      // packs a ZapSig* message
+  uint32 id = 4;                       // request id, echoed in the response
+  uint32 order = 5;                    // ordering sequence
+}
+
+message ZapResponsePBuf {              // zap → zserver (reply OR unsolicited signal)
+  string rsp = 1;                      // reply/signal name
+  string ex = 2;                       // exception string, empty on success
+  ZserverMessagePriorityPEnum priority = 3;
+  google.protobuf.Any params = 4;
+  uint32 id = 5;                       // echoes the command id (0 for signals)
+  uint32 order = 6;
+}
+
+enum ZserverMessagePriorityPEnum {     // RE-inferred value names/order
+  ZSERVER_PRIORITY_LOW = 0;
+  ZSERVER_PRIORITY_NORMAL = 1;
+  ZSERVER_PRIORITY_HIGH = 2;
+}
+
+// ===== Leaf types =====
+
+message EuidPBuf { bytes euid = 1; }                 // RE-inferred: an 8-byte EUI64
+message U255BuffPBuf { bytes data = 1; }             // RE-inferred: a <=255-byte buffer
+message SourceRoutePBuf { repeated uint32 relays = 1; } // RE-inferred: relay SIDs
+message HopPBuf { uint32 sid = 1; uint32 lqi = 2; }  // RE-inferred, diagnostic
+message RoutePBuf { uint32 dest = 1; repeated uint32 relays = 2; } // RE-inferred, diagnostic
+
+enum ApsOptionPEnum {                  // RE-inferred: EmberApsOption bits
+  APS_OPTION_NONE = 0;
+  APS_OPTION_ENCRYPTION = 32;
+  APS_OPTION_RETRY = 64;
+  APS_OPTION_SOURCE_EUI64 = 256;
+  APS_OPTION_DESTINATION_EUI64 = 2048;
+}
+
+enum ZigbeeNodeDeviceTypePEnum {       // RE-inferred
+  ZB_DEVICE_UNKNOWN = 0;
+  ZB_DEVICE_COORDINATOR = 1;
+  ZB_DEVICE_ROUTER = 2;
+  ZB_DEVICE_END_DEVICE = 3;
+  ZB_DEVICE_SLEEPY_END_DEVICE = 4;
+}
+
+// ===== Ember value types (verbatim) =====
+
+message ApsFramePBuf {
+  uint32 profileId = 1;
+  uint32 clusterId = 2;
+  uint32 sourceEndpoint = 3;
+  uint32 destinationEndpoint = 4;
+  ApsOptionPEnum options = 5;
+  uint32 groupId = 6;
+  uint32 sequence = 7;
+}
+
+message C4EmberKeyDataPBuf { bytes contents = 1; }
+
+message C4EmberNetworkParametersPBuf {
+  bytes extendedPanId = 1;
+  uint32 panId = 2;
+  int32 radioTxPower = 3;
+  uint32 radioChannel = 4;
+  EmberJoinMethodPEnum joinMethod = 5;
+  uint32 nwkManagerId = 6;
+  uint32 nwkUpdateId = 7;
+  uint32 channels = 8;
+}
+
+message C4EmberInitialSecurityStatePBuf {
+  uint32 bitmask = 1;
+  C4EmberKeyDataPBuf preconfiguredKey = 2;
+  C4EmberKeyDataPBuf networkKey = 3;
+  uint32 networkKeySequenceNumber = 4;
+}
+
+message C4EmberKeyStructPBuf {
+  EmberKeyStructBitmaskPEnum bitmask = 1;
+  EmberKeyTypePEnum type = 2;
+  C4EmberKeyDataPBuf key = 3;
+  uint32 outgoingFrameCounter = 4;
+  uint32 incomingFrameCounter = 5;
+  uint32 sequenceNumber = 6;
+  bytes partnerEUI64 = 7;
+}
+
+enum EmberJoinMethodPEnum {
+  EMBER_USE_MAC_ASSOCIATION = 0;
+  EMBER_USE_NWK_REJOIN = 1;
+  EMBER_USE_NWK_REJOIN_HAVE_NWK_KEY = 2;
+  EMBER_USE_NWK_COMMISSIONING = 3;
+}
+enum EmberKeyTypePEnum {
+  EMBER_KEY_TYPE_NONE = 0;
+  EMBER_TRUST_CENTER_LINK_KEY = 1;
+  EMBER_CURRENT_NETWORK_KEY = 3;
+  EMBER_NEXT_NETWORK_KEY = 4;
+  EMBER_APPLICATION_LINK_KEY = 5;
+}
+enum EmberKeyStructBitmaskPEnum {
+  EMBER_KEY_NONE = 0;
+  EMBER_KEY_HAS_SEQUENCE_NUMBER = 1;
+  EMBER_KEY_HAS_OUTGOING_FRAME_COUNTER = 2;
+  EMBER_KEY_HAS_INCOMING_FRAME_COUNTER = 4;
+  EMBER_KEY_HAS_PARTNER_EUI64 = 8;
+  EMBER_KEY_IS_AUTHORIZED = 16;
+  EMBER_KEY_PARTNER_IS_SLEEPY = 32;
+}
+
+message IncomingMessagePBuf {
+  uint32 type = 1;
+  ApsFramePBuf apsFrame = 2;
+  uint32 lastHopLqi = 3;
+  int32 lastHopRssi = 4;
+  EuidPBuf sender = 5;
+  uint32 sid = 6;
+  U255BuffPBuf buffer = 7;
+  uint32 bindingIndex = 8;
+  uint32 addressIndex = 9;
+  EuidPBuf zapLid = 10;
+  uint32 zapSid = 11;
+}
+
+message OutgoingMessagePBuf {
+  uint32 type = 1;
+  EuidPBuf euid = 2;
+  uint32 source = 3;
+  uint32 destination = 4;
+  uint32 nwkSequence = 5;
+  ApsFramePBuf apsFrame = 6;
+  uint32 messageTag = 7;
+  uint32 radius = 8;
+  uint32 hops = 9;
+  uint32 nonMemberRadius = 10;
+  U255BuffPBuf buffer = 11;
+  uint32 priority = 12;
+  SourceRoutePBuf route = 13;
+  uint32 seqNum = 14;
+  google.protobuf.Timestamp timestamp = 15;
+  ZigbeeNodeDeviceTypePEnum deviceType = 16;
+}
+
+message OutgoingResultPBuf {
+  EuidPBuf euid = 1;
+  uint32 status = 2;
+  uint32 seqNum = 3;
+  uint32 messageTag = 4;
+  bool reflashPacket = 5;
+}
+
+message ZapStatsPBuf {
+  google.protobuf.Timestamp timeStarted = 1;
+  uint32 rolloverCount = 2;
+  uint64 noBuffersCount = 3;
+  uint32 stackVersion = 4;
+  uint32 protocolVersion = 5;
+  uint32 stackId = 6;
+}
+
+// ===== ZapSig* — the Any payloads, keyed by cmd/rsp =====
+
+message ZapSigZapInfoPBuf { ZapStatsPBuf stats = 1; }                 // rsp: getZapInfo
+message ZapSigGetNetworkParametersPBuf {                              // rsp: getNetworkParameters
+  uint32 status = 1;
+  uint32 nodeType = 2;
+  C4EmberNetworkParametersPBuf netParams = 3;
+}
+message ZapSigEmberNetworkParametersPBuf { C4EmberNetworkParametersPBuf netParams = 1; }
+message ZapSigU8EmberNetworkParametersPBuf {                          // cmd: formNetwork/joinNetwork
+  uint32 value = 1;                                                   // radioTxPower / method
+  C4EmberNetworkParametersPBuf netParams = 2;
+}
+message ZapSigC4EmberInitialSecurityStatePBuf { C4EmberInitialSecurityStatePBuf state = 1; } // cmd: setInitialSecurityState
+message ZapSigIncomingMessagePBuf { IncomingMessagePBuf message = 1; }        // signal
+message ZapSigOutgoingMessagesPBuf { repeated OutgoingMessagePBuf messages = 1; } // cmd: sendMessage
+message ZapSigOutgoingResultsPBuf { repeated OutgoingResultPBuf results = 1; }    // rsp: sendMessage
+message ZapSigMessageSentHandlerPBuf {                                // signal: messageSent
+  uint32 type = 1;
+  EuidPBuf sender = 2;
+  ApsFramePBuf apsFrame = 3;
+  uint32 messageTag = 4;
+  uint32 status = 5;
+  U255BuffPBuf buffer = 6;
+  EuidPBuf zapLid = 7;
+}
+message ZapSigStackStatusPBuf {                                       // signal: stackStatus
+  uint32 status = 1;
+  EuidPBuf lid = 2;
+  uint32 sid = 3;
+  uint32 maxPayloadLength = 4;
+  C4EmberKeyStructPBuf trustCenterLinkKey = 5;
+  C4EmberKeyStructPBuf trustCenterMasterKey = 6;
+  C4EmberKeyStructPBuf trustCurrentNetworkKey = 7;
+  C4EmberKeyStructPBuf trustNextNetworkKey = 8;
+  C4EmberKeyStructPBuf applicationLinkKey = 9;
+  C4EmberKeyStructPBuf applicationMasterKey = 10;
+}
+message ZapSigIncomingRouteRecordHandlerPBuf {                        // signal
+  uint32 source = 1;
+  EuidPBuf sourceEui = 2;
+  uint32 lastHopLqi = 3;
+  int32 lastHopRssi = 4;
+  SourceRoutePBuf relays = 5;
+  map<uint32, EuidPBuf> lidUpdates = 6;
+}
+message ZapSigRtgLqiPBuf {                                            // rsp: refreshRoutes
+  repeated HopPBuf hops = 1;
+  repeated RoutePBuf routes = 2;
+}
+message ZapSigSscpPBuf {                                              // cmd: sendSscp
+  U255BuffPBuf packet = 1;
+  repeated uint32 troubledNodes = 2;
+}
+
+// Generic typed-argument signals (used by several commands/replies):
+message ZapSigU8PBuf { uint32 value = 1; }                           // cmd: permitJoining (duration)
+message ZapSigU16PBuf { uint32 value = 1; }
+message ZapSigU32PBuf { uint32 value = 1; }
+message ZapSigU8U8PBuf { uint32 value1 = 1; uint32 value2 = 2; }
+message ZapSigU16U32PBuf { uint32 value1 = 1; uint32 value2 = 2; }
+message ZapSigU16SetPBuf { repeated uint32 values = 1; }             // cmd: setZaps (zap SIDs)
+message ZapSigU16EuidU8EuidPBuf { uint32 value1 = 1; EuidPBuf value2 = 2; uint32 value3 = 3; EuidPBuf value4 = 4; }
+message ZapSigU16EuidU8U8U16PBuf { uint32 value1 = 1; EuidPBuf value2 = 2; uint32 value3 = 3; uint32 value4 = 4; uint32 value5 = 5; }
+message ZapSigU8BoolU16EuidU8EuidU16PBuf {
+  uint32 value1 = 1; bool value2 = 2; uint32 value3 = 3; EuidPBuf value4 = 4;
+  uint32 value5 = 5; EuidPBuf value6 = 6; uint32 value7 = 7;
+}

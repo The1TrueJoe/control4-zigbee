@@ -58,17 +58,14 @@ Two daemons, from the factory image: **[proven]**
 `AddZap(ip)` then `asyncConnect` (boost::asio) out to each AP. The per-AP
 connection is a "Zproxy". No TLS. **[proven]**
 
-**Framing & messages.** Protocol Buffers. **[strong]**
-- `c4::ZapCommand` and `c4::ZapResponse`, each with
-  `fromProtobuf(const google::protobuf::Any&)` → messages are packed in a
-  `google.protobuf.Any` envelope.
-- Both carry a generic `c4::ZserverParams` parameter bag and a
-  `c4::ZserverMessagePriority::Enum`. `ZapCommand::id(uint32)` tags each command.
-- Because parameters ride in one generic `ZserverParams` container (not a
-  distinct message type per command), **the schema to reimplement is small**: the
-  `Any` envelope + `ZserverParams` + the priority enum, plus the command-id map.
-- Length delimiting on the socket (varint prefix vs fixed header) is **[open]** —
-  settle with a capture.
+**Framing & messages.** Protocol Buffers — **recovered in full**, see §9. **[proven]**
+- Envelope `ZapCommandPBuf` (server→AP) / `ZapResponsePBuf` (AP→server). Each
+  carries a `cmd`/`rsp` **string** dispatch key, a `ZserverMessagePriorityPEnum`,
+  a `google.protobuf.Any params`, a `uint32 id` (echoed) and a `uint32 order`.
+- `params` is an `Any` that packs one of the `ZapSig*` payload messages, chosen
+  by the `cmd`/`rsp` string. Dispatch is **by name**, not by a numeric opcode.
+- Length delimiting of each message on the TCP stream (varint prefix vs fixed
+  4-byte header) is **[open]** — the one thing a live capture still settles.
 
 **Semantics = remoted EZSP.** The RPC is a transport for EmberZNet. On the
 `zserver` side, `ZapHandler::handle_*` are 1:1 with EZSP callbacks; `zap` executes
@@ -209,3 +206,71 @@ members extracted to a scratchpad: `control4/bin/{zap,zserver2}`,
 the node broker `zigbeeConvenience.js`. x86 32-bit ELF, stripped; symbol/string
 mining first, Ghidra-headless (Java scripts, Ghidra 12) for the **[open]** items.
 Live reference: the stock controller at 10.0.0.139 runs the real `zserver`.
+
+---
+
+## 9. Recovered protobuf schema & dispatch (Phase 2)
+
+The whole schema was recovered from `libzap.so` — protobuf C++ embeds a
+serialized `FileDescriptorProto` per `.proto`, so the messages are
+self-describing. **36 of 47 decoded verbatim** (exact field numbers/types); the
+11 leftovers are the three google well-known types plus 8 tiny leaf types
+(`EuidPBuf`, `U255BuffPBuf`, `SourceRoutePBuf`, `HopPBuf`, `RoutePBuf`, and three
+enums) whose descriptors live in a lib not in the backup — reconstructed from
+usage and marked `RE-inferred` in [`proto/c4zap.proto`](proto/c4zap.proto).
+Package `c4.pb`, proto3.
+
+**Envelope** (verbatim):
+
+```proto
+message ZapCommandPBuf  { string cmd = 1; ZserverMessagePriorityPEnum priority = 2;
+                         google.protobuf.Any params = 3; uint32 id = 4; uint32 order = 5; }
+message ZapResponsePBuf { string rsp = 1; string ex = 2; ZserverMessagePriorityPEnum priority = 3;
+                         google.protobuf.Any params = 4; uint32 id = 5; uint32 order = 6; }
+```
+
+**Dispatch table** — `cmd` string → `Any`-packed param type (server→AP), and the
+reply/signal `rsp` the AP sends back. Recovered from `ZapHandler`/`EzspBridgeImpl`
+`handle*` symbols; each is a remoted EZSP op on the local 4.7.2 radio.
+
+| `cmd` (server→AP) | params type | reply / signal |
+|---|---|---|
+| `getZapInfo` | — | `ZapSigZapInfoPBuf` (stack/protocol version, EUI) |
+| `getNetworkParameters` | — | `ZapSigGetNetworkParametersPBuf` |
+| `setInitialSecurityState` | `ZapSigC4EmberInitialSecurityStatePBuf` | status | 
+| `formNetwork` / `scanAndFormNetwork` | `ZapSigU8EmberNetworkParametersPBuf` | `stackStatus` signal |
+| `joinNetwork` | `ZapSigU8EmberNetworkParametersPBuf` | `stackStatus` signal |
+| `leaveNetwork` | — | `stackStatus` signal |
+| `permitJoining` | `ZapSigU8PBuf` (duration s) | status |
+| `setNetworkManagerRequest` | `ZapSigU16U32PBuf` (mgr id, channels) | status |
+| `sendMessage` | `ZapSigOutgoingMessagesPBuf` | `ZapSigOutgoingResultsPBuf` |
+| `sendSscp` | `ZapSigSscpPBuf` (source-route packet) | status |
+| `setZaps` | `ZapSigU16SetPBuf` (peer zap SIDs) | status |
+| `refreshRoutes` | — | `ZapSigRtgLqiPBuf` |
+| `setLogLevel` | `ZapSigU8PBuf` | status |
+| `restartFrontPanel` / `dumpStatus` | — | status |
+
+**Unsolicited signals** (AP→server, `id`=0): `stackStatus`
+(`ZapSigStackStatusPBuf` — carries SID/LID and the key structs),
+`incomingMessage` (`ZapSigIncomingMessagePBuf`), `messageSent`
+(`ZapSigMessageSentHandlerPBuf`), `incomingRouteRecord`
+(`ZapSigIncomingRouteRecordHandlerPBuf`).
+
+**Security model, confirmed by the schema.** `setInitialSecurityState` carries
+the `networkKey` (`C4EmberKeyDataPBuf.contents`, 16 bytes) **from the server down
+to the AP**. The AP is handed the key; it is not the AP's secret. Reimplementing
+the AP therefore circumvents nothing — it executes the EZSP the Director sends.
+
+**Still [open] (needs one live capture):** the TCP length-framing of each message;
+the 8 `RE-inferred` leaf field layouts (`EuidPBuf`/`U255BuffPBuf` are the ones on
+the hot path — near-certainly a single `bytes` field); and the exact `SSCP`
+handshake sequence the server runs right after connect.
+
+## 10. Method addendum (Phase 2)
+
+Schema recovery: `scratchpad/extract_descriptors.py` scans the ELF for embedded
+`FileDescriptorProto` blobs (start marker `0x0A <len> "<name>.proto"`), walks the
+wire format to each blob's end, and decodes with py-protobuf. Run against
+`libzap.so` (not `zap`/`zserver2`, which link it). No Control4 artifact is
+committed; the script and the generated `proto/c4zap.proto` are a clean-room
+reimplementation for interoperability.
