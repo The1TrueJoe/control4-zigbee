@@ -58,7 +58,11 @@ struct Config {
     http_addr: String,
     mqtt_host: String,
     mqtt_port: u16,
-    mqtt_base: String,
+    /// None when we cannot derive iod's exact id and no override is set — we then
+    /// leave MQTT OFF rather than risk publishing a retained topic under a WRONG
+    /// id, which the openhc-control4 driver would lock onto and so drop iod's own
+    /// topics (breaking the box's relay/contact IO). HTTP control stays up.
+    mqtt_base: Option<String>,
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -77,18 +81,23 @@ fn topic_id(hostname: &str, mac: Option<&str>) -> String {
 }
 
 /// `openhc/<id>` derived like iod: hostname + the OHC_ID_IFACE (default eth0) MAC.
-fn default_base() -> String {
+/// None if the MAC can't be read — publishing under the bare hostname would be a
+/// DIFFERENT id than iod's and could poison the driver's id lock, so we refuse.
+fn default_base() -> Option<String> {
+    let iface = env_or("OHC_ID_IFACE", "eth0");
+    let mac = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok()?;
+    if mac.trim().is_empty() {
+        return None;
+    }
     let hostname = std::fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "openhc".into());
-    let iface = env_or("OHC_ID_IFACE", "eth0");
-    let mac = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok();
-    format!("openhc/{}", topic_id(&hostname, mac.as_deref()))
+    Some(format!("openhc/{}", topic_id(&hostname, Some(&mac))))
 }
 
 impl Config {
     fn from_env() -> Config {
-        let base = std::env::var("OHC_MQTT_BASE").unwrap_or_else(|_| default_base());
+        let base = std::env::var("OHC_MQTT_BASE").ok().or_else(default_base);
         Config {
             tty: std::env::var("OHC_ZIGBEE_TTY").ok().filter(|s| !s.is_empty()),
             baud: env_or("OHC_ZIGBEE_C4_BAUD", "115200").parse().unwrap_or(115200),
@@ -120,9 +129,18 @@ pub fn run() -> Result<(), String> {
     {
         let (sh_h, addr) = (sh.clone(), cfg.http_addr.clone());
         std::thread::spawn(move || control::http_thread(sh_h, addr));
-        let (sh_m, host, base) = (sh.clone(), cfg.mqtt_host.clone(), cfg.mqtt_base.clone());
-        let port = cfg.mqtt_port;
-        std::thread::spawn(move || control::mqtt_thread(sh_m, host, port, base));
+        match cfg.mqtt_base.clone() {
+            Some(base) => {
+                let (sh_m, host) = (sh.clone(), cfg.mqtt_host.clone());
+                let port = cfg.mqtt_port;
+                eprintln!("c4zapd: MQTT base {base}");
+                std::thread::spawn(move || control::mqtt_thread(sh_m, host, port, base));
+            }
+            None => eprintln!(
+                "c4zapd: MQTT OFF — can't derive iod's box id (no MAC on OHC_ID_IFACE); \
+                 set OHC_MQTT_BASE=openhc/<id> to enable. HTTP control still up."
+            ),
+        }
     }
 
     match (mode, cfg.tty.as_deref()) {
