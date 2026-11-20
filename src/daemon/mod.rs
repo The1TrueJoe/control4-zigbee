@@ -65,14 +65,30 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// iod's box id: `<hostname>-<MAC>`, the MAC colon-stripped and upper-cased
+/// (e.g. `openea3-000FFF1F3565`). c4zapd must publish under the SAME id iod uses
+/// or the openhc-control4 driver (which locks onto iod's id) drops our topics.
+fn topic_id(hostname: &str, mac: Option<&str>) -> String {
+    let host = hostname.trim();
+    match mac.map(|m| m.trim().replace(':', "").to_uppercase()) {
+        Some(m) if !m.is_empty() => format!("{host}-{m}"),
+        _ => host.to_string(),
+    }
+}
+
+/// `openhc/<id>` derived like iod: hostname + the OHC_ID_IFACE (default eth0) MAC.
+fn default_base() -> String {
+    let hostname = std::fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "openhc".into());
+    let iface = env_or("OHC_ID_IFACE", "eth0");
+    let mac = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok();
+    format!("openhc/{}", topic_id(&hostname, mac.as_deref()))
+}
+
 impl Config {
     fn from_env() -> Config {
-        let base = std::env::var("OHC_MQTT_BASE").unwrap_or_else(|_| {
-            let host = std::fs::read_to_string("/etc/hostname")
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| "openhc".into());
-            format!("openhc/{host}")
-        });
+        let base = std::env::var("OHC_MQTT_BASE").unwrap_or_else(|_| default_base());
         Config {
             tty: std::env::var("OHC_ZIGBEE_TTY").ok().filter(|s| !s.is_empty()),
             baud: env_or("OHC_ZIGBEE_C4_BAUD", "115200").parse().unwrap_or(115200),
@@ -188,4 +204,18 @@ fn drain_callbacks(ncp: &mut NcpSerial, writer: &mut impl io::Write) -> io::Resu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::topic_id;
+
+    #[test]
+    fn topic_id_matches_iod() {
+        // Verified against the live EA3: hostname `openea3`, eth0 MAC
+        // 00:0f:ff:1f:35:65, iod retained topics under openhc/openea3-000FFF1F3565.
+        assert_eq!(topic_id("openea3\n", Some("00:0f:ff:1f:35:65\n")), "openea3-000FFF1F3565");
+        assert_eq!(topic_id("openea3", None), "openea3");
+        assert_eq!(topic_id("openea3", Some("")), "openea3");
+    }
 }

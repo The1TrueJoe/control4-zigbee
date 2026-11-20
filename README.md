@@ -65,7 +65,7 @@ once this repo is vendored into openhc-control4.
 | `OHC_ZIGBEE_C4_BAUD` | `115200` | C4 4.7.2 runs at 115200 RTS/CTS |
 | `OHC_C4ZIGBEE_AP_BIND` | `0.0.0.0:7910` | where the Director connects |
 | `OHC_C4ZIGBEE_HTTP` | `127.0.0.1:7920` | control HTTP |
-| `OHC_MQTT_HOST/PORT/BASE` | `127.0.0.1:1883`, `openhc/<host>` | control MQTT |
+| `OHC_MQTT_HOST/PORT/BASE` | `127.0.0.1:1883`, `openhc/<id>` | control MQTT. `<id>` is derived like iod: `<hostname>-<MAC>` (MAC of `OHC_ID_IFACE`, default eth0, upper-cased, no colons — e.g. `openea3-000FFF1F3565`), so c4zapd and iod share a topic root. Override with `OHC_MQTT_BASE`. |
 | `OHC_C4ZIGBEE_STATE` | `/data/ohc/c4zigbee.mode` | persisted mode |
 | `OHC_ZIGBEE_TOOL` | `ohc-zigbee` | the openHC NCP flash tool to drive |
 
