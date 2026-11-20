@@ -14,7 +14,7 @@ use flasher::ZigbeeToolFlasher;
 use ncp_serial::NcpSerial;
 use std::io;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +24,12 @@ pub struct Shared {
     pub stack: Mutex<Option<String>>,
     pub ap_listening: AtomicBool,
     pub director_connected: AtomicBool,
+    // Zap control state, driven over MQTT by openhc-control4's driver and read
+    // back for GET_ZAP_INFO/GET_IS_IDENTIFIED. `identified` is derived from the
+    // NCP being up (ap_listening), not stored here.
+    pub enabled: AtomicBool,
+    pub coordinator: AtomicBool,
+    pub owner: AtomicU32,
     store: ModeStore,
 }
 
@@ -88,6 +94,9 @@ pub fn run() -> Result<(), String> {
         stack: Mutex::new(None),
         ap_listening: AtomicBool::new(false),
         director_connected: AtomicBool::new(false),
+        enabled: AtomicBool::new(false),
+        coordinator: AtomicBool::new(false),
+        owner: AtomicU32::new(0),
         store,
     });
 

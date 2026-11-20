@@ -72,10 +72,16 @@ once this repo is vendored into openhc-control4.
 Control surface:
 
 ```sh
-curl 127.0.0.1:7920/api/zigbee                      # {mode, ncp_stack, ap:{listening,director_connected}}
+curl 127.0.0.1:7920/api/zigbee                      # {mode, ncp_stack, enabled, coordinator, owner, identified, ap:{…}}
 curl -XPOST 127.0.0.1:7920/api/zigbee/mode -d control4   # swap firmware + persist
 mosquitto_pub -t 'openhc/<host>/cmd/zigbee/mode' -m standard
+# zap bridge (openhc-control4 driver drives these; retained state is read back for GET_ZAP_INFO/GET_IS_IDENTIFIED):
+mosquitto_pub -t 'openhc/<host>/cmd/zigbee' -m '{"op":"enable","coordinator":0,"owner":15}'
 ```
+
+`<base>/state/zigbee` is retained and carries `{enabled, coordinator, owner,
+identified, …}`; `identified` is true iff the EM357 NCP is up. The driver bridge
+contract (ops `enable`/`disable`/`zserver`/`channel`) is in `src/daemon/control.rs`.
 
 ## Provisioning an EM357 stuck on mfgtest firmware (`em357flash`)
 
