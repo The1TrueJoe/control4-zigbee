@@ -1,0 +1,29 @@
+[package]
+name = "c4zap"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "openHC EM357 as a native Control4 Zigbee access point (zserver⇄zap on TCP 7910) + a standard/Control4 Zigbee mode toggle. Pulls into openhc-control4."
+
+[[bin]]
+name = "c4zapd"
+path = "src/main.rs"
+
+[lib]
+name = "c4zap"
+path = "src/lib.rs"
+
+# The protocol + EZSP core (pb/wire/ezsp/bridge/mode) is std-only and fully
+# unit-tested without hardware. Heavy deps are for the daemon wiring only and
+# are pulled lazily; they match openHC's iod stack (rumqttc, serde).
+[dependencies]
+serialport = { version = "4", optional = true }
+rumqttc = { version = "0.24", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tiny_http = { version = "0.12", optional = true }
+
+[features]
+# `daemon` turns on the runnable binary bits. `cargo test` runs the core without them.
+default = ["daemon"]
+daemon = ["dep:serialport", "dep:rumqttc", "dep:serde", "dep:serde_json", "dep:tiny_http"]
