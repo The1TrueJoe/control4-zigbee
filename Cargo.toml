@@ -17,7 +17,7 @@ path = "src/lib.rs"
 # unit-tested without hardware. Heavy deps are for the daemon wiring only and
 # are pulled lazily; they match openHC's iod stack (rumqttc, serde).
 [dependencies]
-serialport = { version = "4", optional = true }
+libc = { version = "0.2", optional = true }
 rumqttc = { version = "0.24", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -26,4 +26,4 @@ tiny_http = { version = "0.12", optional = true }
 [features]
 # `daemon` turns on the runnable binary bits. `cargo test` runs the core without them.
 default = ["daemon"]
-daemon = ["dep:serialport", "dep:rumqttc", "dep:serde", "dep:serde_json", "dep:tiny_http"]
+daemon = ["dep:libc", "dep:rumqttc", "dep:serde", "dep:serde_json", "dep:tiny_http"]
