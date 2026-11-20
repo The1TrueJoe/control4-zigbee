@@ -5,48 +5,116 @@ point**, with a toggle between **standard Zigbee** (ordinary Zigbee 3.0 / HA /
 zigbee2mqtt) and **Control4 Zigbee** (join the Control4 mesh as an AP the Director
 sees natively).
 
-Designed to be pulled into [`openhc-control4`](../openhc-control4) as a component
+Built to be pulled into [`openhc-control4`](../openhc-control4) as a component
 (a git submodule, like `control4-lua-mqtt`), reusing openHC's existing `zigbee`
-feature rather than duplicating it.
+feature rather than duplicating the NCP flashing.
+
+The reverse-engineering and feasibility/legal verdict are in
+[`PROTOCOL.md`](PROTOCOL.md); the wire schema is [`proto/c4zap.proto`](proto/c4zap.proto).
+
+## How it works
+
+A Control4 Zigbee **access point** is the `zap` daemon: it listens on **TCP
+7910**, the Director's `zserver` dials in by IP, and it bridges a **protobuf RPC
+⇄ EZSP** on a local EM357 running **EmberZNet 4.7.2 (EZSP v4)**. The network key
+and mesh ownership stay in the Director. `c4zap` reimplements that AP side.
+
+Because standard Zigbee needs a *different* NCP stack (6.7.8 / EZSP v8), the
+mode **toggle is a firmware swap** — which openHC's `ohc-zigbee` tool already
+performs (proven on an EA1). `c4zap` drives that tool; it does not reflash itself.
+
+```
+ Director (zserver, 10.0.0.139) --TCP 7910--> c4zapd (openHC box) --ASH/EZSPv4--> EM357 (4.7.2)
+                                                   │
+                                   HTTP /api/zigbee + MQTT <base>/…/zigbee  (dashboard / openhc-control4)
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/pb.rs` | minimal protobuf wire codec (no prost/protoc dep) |
+| `src/wire.rs` | ZapCommand/ZapResponse + Any envelope, 7910 framing, typed hot-path messages |
+| `src/ezsp.rs` | ASH framing + EZSP v4 frames + the `Ncp` trait (+ `MockNcp`) |
+| `src/bridge.rs` | `cmd` → EZSP dispatch (getZapInfo, getNetworkParameters, form/join, security, permitJoining) |
+| `src/mode.rs` | standard⇄control4 toggle (firmware swap via a `Flasher` trait) + persistence |
+| `src/daemon/` | the runnable `c4zapd`: serial NCP, the 7910 ZapServer, HTTP+MQTT control surface |
+
+The protocol/EZSP/bridge/mode **core is dependency-free and unit-tested without
+hardware** (`cargo test --no-default-features --lib`). The daemon's deps
+(`serialport`, `rumqttc`, `tiny_http`) are behind the default `daemon` feature
+and match openHC's iod stack.
+
+## Build & test
+
+```sh
+cargo test                       # full suite (23 tests)
+cargo test --no-default-features --lib   # core only, no heavy deps
+cargo build --release            # the c4zapd binary
+```
+
+On an openHC box it builds through `packages/build.sh` like the other crates
+once this repo is vendored into openhc-control4.
+
+## Configure (board.env)
+
+| var | default | meaning |
+|---|---|---|
+| `OHC_ZIGBEE_TTY` | — | the EM357 serial port (EA: `/dev/ttyUSB0`) |
+| `OHC_ZIGBEE_C4_BAUD` | `115200` | C4 4.7.2 runs at 115200 RTS/CTS |
+| `OHC_C4ZIGBEE_AP_BIND` | `0.0.0.0:7910` | where the Director connects |
+| `OHC_C4ZIGBEE_HTTP` | `127.0.0.1:7920` | control HTTP |
+| `OHC_MQTT_HOST/PORT/BASE` | `127.0.0.1:1883`, `openhc/<host>` | control MQTT |
+| `OHC_C4ZIGBEE_STATE` | `/data/ohc/c4zigbee.mode` | persisted mode |
+| `OHC_ZIGBEE_TOOL` | `ohc-zigbee` | the openHC NCP flash tool to drive |
+
+Control surface:
+
+```sh
+curl 127.0.0.1:7920/api/zigbee                      # {mode, ncp_stack, ap:{listening,director_connected}}
+curl -XPOST 127.0.0.1:7920/api/zigbee/mode -d control4   # swap firmware + persist
+mosquitto_pub -t 'openhc/<host>/cmd/zigbee/mode' -m standard
+```
+
+## On-rig test procedure
+
+Rig: Director/`zserver` at **10.0.0.139**; EM357 on the openHC EA3 at
+**10.0.0.105** (`/dev/ttyUSB0`). **Do not touch 10.0.0.105 while it is
+mid-reflash** — coordinate before using it (or use another box with a free EM357).
+
+1. Deploy `c4zapd` to the box; set `OHC_ZIGBEE_TTY=/dev/ttyUSB0` in board.env.
+2. `/etc/init.d/S91ohczigbee stop` (free the port from ohc-zigbee/z2m).
+3. `curl -XPOST 127.0.0.1:7920/api/zigbee/mode -d control4` — this restores
+   Control4's stock 4.7.2 image (via `ohc-zigbee --restore-stock`) and persists
+   the mode. Confirm `GET /api/zigbee` shows `"ncp_stack":"4.7.2…"`.
+4. Start `c4zapd`; it opens the NCP and listens on :7910.
+5. In Composer, add the openHC box as a **Zigbee access point** (by its IP) and
+   let the Director connect. Watch for `zserver connected from 10.0.0.139` and
+   `director_connected:true`.
+6. Join a real Control4 Zigbee device and confirm it meshes through the box.
+
+**Capture while testing** (`tcpdump -i any -w zap.pcap port 7910`) to confirm the
+remaining open items (below) against live bytes.
 
 ## Status
 
-**Phase 1 (research) complete.** See [`PROTOCOL.md`](PROTOCOL.md) for the full
-reverse-engineering of Control4's Zigbee server/AP system.
+**Proven / done**
+- Full AP↔zserver protocol recovered: TCP 7910, protobuf envelope + dispatch
+  table + signals, security model. See `PROTOCOL.md` §9.
+- Dependency-free protocol/EZSP/bridge/mode core, 23 tests green.
+- Mode toggle = firmware swap, driven through openHC's proven flasher; persisted.
+- Runnable `c4zapd`: 7910 ZapServer bridge + HTTP/MQTT control surface.
 
-### Proven
-- Control4 Zigbee = **one `zserver` driving N radios**; a **Zigbee AP** is the
-  `/control4/bin/zap` daemon: it **listens on TCP 7910**, the Director's `zserver`
-  dials it by IP, and it bridges a **protobuf RPC ⇄ EZSP** on a local EM357. The
-  AP owns no mesh state and no secrets — the network key stays in the Director.
-- The AP radio runs **EmberZNet 4.7.2 (EZSP v4, 115200 RTS/CTS)**; standard
-  Zigbee needs **6.7.8 (EZSP v8, 57600 XON/XOFF)**. So the mode toggle is a
-  **firmware swap**, and **openHC already performs that swap, proven on an EA1**
-  (`packages/zigbee`: `zigbee --flash` / `--restore-stock`).
-
-### Open (needs owner go-ahead + a free test box)
-- Exact 7910 frame delimiting, the `ZserverParams` field numbers, the
-  command-id↔EZSP map, and the SSCP connect handshake — all settle with one
-  captured live `zserver⇄zap` session.
-- **Legal sign-off before building the 7910 daemon** (interop RE of the owner's
-  own hardware; details in `PROTOCOL.md §7`).
-
-## Planned shape (Phase 2, scoped to the above)
-
-One small daemon + a control surface, matching how openHC's `iod`/dashboard work:
-
-- **Mode toggle** — `standard` vs `control4`. Drives the firmware swap (reusing
-  openHC's flasher) and hands the radio to the right owner. Persisted. Low risk,
-  proven feasible.
-- **C4 AP daemon** — a `ZapServer` on 7910 that speaks the protobuf envelope and
-  bridges to the 4.7.2 EM357. Built only after sign-off.
-- **Control surface** — HTTP/MQTT, so the openHC dashboard / `openhc-control4` can
-  read and set the mode. Interface defined before implementation.
+**Open — needs the on-rig capture above**
+- The 7910 length-framing (assumed 4-byte BE prefix; isolated in `wire::read_frame`).
+- 8 `RE-inferred` leaf field layouts (`EuidPBuf`/`U255BuffPBuf` on the hot path).
+- The SSCP connect handshake sequence and the EZSP↔protobuf marshalling for
+  device traffic (`sendMessage` / `incomingMessage`).
+- `ncp_serial` ASH session hardening (retransmit/recovery) on real hardware.
 
 ## Hard rules
 
 - One physical radio → **one mode at a time**.
 - **Never** commit any Control4 or Silicon Labs binary or `.ebl` firmware. The
-  4.7.2 image is taken at runtime from the box's own recovery partition, never
-  shipped (openHC's existing pattern).
-- Don't disrupt rig box EA3 `10.0.0.105` (mid-reflash elsewhere).
+  4.7.2 image is taken at runtime from the box's own recovery partition (openHC's
+  existing pattern), never shipped.
