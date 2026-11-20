@@ -9,6 +9,13 @@ description = "openHC EM357 as a native Control4 Zigbee access point (zserver⇄
 name = "c4zapd"
 path = "src/main.rs"
 
+# Recovery tool: provision an EM357 stuck on Control4 mfgtest firmware (see the
+# file header). Needs the libc serial from the `daemon` feature.
+[[bin]]
+name = "em357flash"
+path = "src/bin/em357flash.rs"
+required-features = ["daemon"]
+
 [lib]
 name = "c4zap"
 path = "src/lib.rs"

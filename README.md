@@ -39,6 +39,7 @@ performs (proven on an EA1). `c4zap` drives that tool; it does not reflash itsel
 | `src/bridge.rs` | `cmd` → EZSP dispatch (getZapInfo, getNetworkParameters, form/join, security, permitJoining) |
 | `src/mode.rs` | standard⇄control4 toggle (firmware swap via a `Flasher` trait) + persistence |
 | `src/daemon/` | the runnable `c4zapd`: serial NCP, the 7910 ZapServer, HTTP+MQTT control surface |
+| `src/bin/em357flash.rs` | recovery tool: provision an EM357 stuck on Control4 mfgtest firmware (see below) |
 
 The protocol/EZSP/bridge/mode **core is dependency-free and unit-tested without
 hardware** (`cargo test --no-default-features --lib`). The daemon's deps
@@ -76,6 +77,28 @@ curl -XPOST 127.0.0.1:7920/api/zigbee/mode -d control4   # swap firmware + persi
 mosquitto_pub -t 'openhc/<host>/cmd/zigbee/mode' -m standard
 ```
 
+## Provisioning an EM357 stuck on mfgtest firmware (`em357flash`)
+
+Some EA units ship with the EM357 on Control4's **manufacturing-test firmware**
+("Control4 MFG UUT Radio", part 920-00017) — it is **not** a Zigbee NCP, so
+nothing (openHC's bring-up, `restore-stock`, `--flash`, or c4zapd) can get an EZSP
+response, and it survives reboots and power-cycles (the reset line is a fixed
+kernel GPIO hog). The mfgtest shell (115200 baud) has a `bootloader` command that
+drops the part into its serial bootloader; openHC's tool can't use that path
+because it reaches the bootloader only via an EZSP `launchStandaloneBootloader`
+(which needs a live app). `em357flash` drives the mfgtest → bootloader → XMODEM
+path to load a real NCP:
+
+```sh
+# on the box, with the radio idle (S91ohczigbee stopped):
+em357flash /dev/ttyUSB0 /usr/share/ohc/zigbee/em357-ncp.ebl   # -> EmberZNet 6.7.8
+```
+
+Once any real NCP is on the radio, openHC's `zigbee --flash` / `--restore-stock`
+work normally (to source `OHC_ZIGBEE_STOCK_ARCHIVE`, use `set -a; . /opt/ohc/board.env; set +a`).
+`em357flash` ships no firmware image — point it at openHC's 6.7.8 `.ebl` or
+Control4's own, extracted at runtime.
+
 ## On-rig test procedure
 
 Rig: Director/`zserver` at **10.0.0.139**; EM357 on the openHC EA3 at
@@ -104,13 +127,18 @@ remaining open items (below) against live bytes.
 - Dependency-free protocol/EZSP/bridge/mode core, 23 tests green.
 - Mode toggle = firmware swap, driven through openHC's proven flasher; persisted.
 - Runnable `c4zapd`: 7910 ZapServer bridge + HTTP/MQTT control surface.
+- **On-rig (EA3 10.0.0.105, 2026-11-20):** the radio was on Control4 mfgtest
+  firmware; `em357flash` provisioned it (→ 6.7.8), then `restore-stock` put
+  Control4's **4.7.2 (EZSP v4, 115200)** on it. `c4zapd` then **opened the live NCP
+  (ASH RST→RSTACK on real hardware) and listens on :7910**; `/api/zigbee` reports it.
+  Proven end-to-end up to the Director connecting.
 
-**Open — needs the on-rig capture above**
-- The 7910 length-framing (assumed 4-byte BE prefix; isolated in `wire::read_frame`).
-- 8 `RE-inferred` leaf field layouts (`EuidPBuf`/`U255BuffPBuf` on the hot path).
-- The SSCP connect handshake sequence and the EZSP↔protobuf marshalling for
-  device traffic (`sendMessage` / `incomingMessage`).
-- `ncp_serial` ASH session hardening (retransmit/recovery) on real hardware.
+**Open — needs the Director (add the box as a Zigbee AP in Composer)**
+- The live `zserver`→`zap` session on 7910, which then settles: the length-framing
+  (assumed 4-byte BE prefix; isolated in `wire::read_frame`), the 8 `RE-inferred`
+  leaf field layouts (`EuidPBuf`/`U255BuffPBuf`), the SSCP connect handshake, and
+  the EZSP↔protobuf marshalling for device traffic (`sendMessage`/`incomingMessage`).
+- `ncp_serial` ASH session hardening (retransmit/recovery) under real traffic.
 
 ## Hard rules
 
